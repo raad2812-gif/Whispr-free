@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="a11y_desc">Lets Whispr Bubble type your dictated text into the box you are using, in any app. It only reads the text box that has your cursor, only when you tap the bubble. Nothing is saved or sent anywhere except the optional Groq polish you turn on yourself.</string>
+</resources>
