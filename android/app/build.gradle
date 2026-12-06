@@ -1,0 +1,36 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.whisprfree.bubble'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.whisprfree.bubble'
+        minSdk 26
+        targetSdk 34
+        versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1') as int)
+        versionName "1.0." + (System.getenv('GITHUB_RUN_NUMBER') ?: '0')
+    }
+
+    // Fixed signing key so new versions install over old ones.
+    // This key only identifies the app for updates; it protects no secrets.
+    signingConfigs {
+        shared {
+            storeFile file('whispr.keystore')
+            storePassword 'whisprfree'
+            keyAlias 'whispr'
+            keyPassword 'whisprfree'
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.shared
+        }
+        debug { signingConfig signingConfigs.shared }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
