@@ -83,7 +83,7 @@ public class MainActivity extends Activity {
         // Settings
         LinearLayout set = new LinearLayout(this);
         set.setOrientation(LinearLayout.VERTICAL);
-        Switch cont = sw("Keep listening through pauses (tap again to finish)", prefs.continuous());
+        Switch cont = sw("Keep listening until I tap stop (works with screen off)", prefs.continuous());
         cont.setOnCheckedChangeListener((b, c) -> prefs.continuous(c));
         set.addView(cont);
         Switch pol = sw("AI polish with Groq (free key)", prefs.polish());

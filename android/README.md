@@ -18,6 +18,7 @@ A floating mic bubble that works over any app. Tap it, talk, tap again, and the 
 
 - Tap a text box in any app, tap the bubble (it turns red), talk, tap again (spinner, then text appears).
 - Drag the bubble to move it. Long-press it to turn it off.
+- It keeps listening until you tap the bubble again, even with the screen off. With the screen off, use the **Stop** button in the notification (lock screen or pull-down), then unlock and the text goes into the box you had open.
 - Say "comma", "period", "question mark", "new line", "new paragraph", or "scratch that".
 
 ## Why the accessibility permission?

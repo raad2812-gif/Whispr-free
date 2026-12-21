@@ -33,6 +33,7 @@ public class BubbleService extends Service {
     static volatile boolean running;
     private static final String CH = "bubble";
     private static final String ACTION_STOP = "stop";
+    private static final String ACTION_FINISH = "finish";
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private WindowManager wm;
@@ -44,16 +45,21 @@ public class BubbleService extends Service {
     private final StringBuilder buffer = new StringBuilder();
     private String partial = "";
     private boolean userStopped;
-    private int emptyInARow;
+    private int emptyInARow, netErrors, clientErrors;
+    private android.os.PowerManager.WakeLock wake;
     private final Runnable stopFallback = () -> { append(partial); partial = ""; finish(); };
 
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
+        if (intent != null && ACTION_FINISH.equals(intent.getAction())) {
+            if (bubble != null && bubble.getState() == BubbleView.State.LISTENING) stopDictation();
+            return START_NOT_STICKY;
+        }
         prefs = new Prefs(this);
         try {
-            Notification n = buildNotification();
+            Notification n = buildNotification(false);
             if (Build.VERSION.SDK_INT >= 30) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
             else startForeground(1, n);
         } catch (Exception e) {
@@ -66,20 +72,44 @@ public class BubbleService extends Service {
         return START_NOT_STICKY;
     }
 
-    private Notification buildNotification() {
+    private Notification buildNotification(boolean listening) {
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CH, "Floating bubble", NotificationManager.IMPORTANCE_MIN));
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getService(this, 1,
             new Intent(this, BubbleService.class).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, CH)
+        Notification.Builder b = new Notification.Builder(this, CH)
             .setSmallIcon(R.drawable.ic_notif)
-            .setContentTitle("Whispr bubble is on")
-            .setContentText("Tap the bubble in any app to dictate")
             .setContentIntent(open)
-            .addAction(new Notification.Action.Builder(null, "Turn off", stop).build())
-            .setOngoing(true)
-            .build();
+            .setOngoing(true);
+        if (listening) {
+            PendingIntent fin = PendingIntent.getService(this, 2,
+                new Intent(this, BubbleService.class).setAction(ACTION_FINISH), PendingIntent.FLAG_IMMUTABLE);
+            b.setContentTitle("Listening")
+             .setContentText("Keeps going until you tap the bubble or Stop")
+             .setVisibility(Notification.VISIBILITY_PUBLIC)
+             .addAction(new Notification.Action.Builder(null, "Stop", fin).build());
+        } else {
+            b.setContentTitle("Whispr bubble is on")
+             .setContentText("Tap the bubble in any app to dictate")
+             .addAction(new Notification.Action.Builder(null, "Turn off", stop).build());
+        }
+        return b.build();
+    }
+
+    private void setListening(boolean on) {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        try { nm.notify(1, buildNotification(on)); } catch (Exception ignored) { }
+        if (on) {
+            if (wake == null) {
+                android.os.PowerManager pm = getSystemService(android.os.PowerManager.class);
+                wake = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "whispr:dictation");
+                wake.setReferenceCounted(false);
+            }
+            wake.acquire(4 * 60 * 60 * 1000L); // safety cap: 4 hours
+        } else if (wake != null && wake.isHeld()) {
+            wake.release();
+        }
     }
 
     // ---------- bubble window ----------
@@ -168,8 +198,9 @@ public class BubbleService extends Service {
             toast("No speech recognizer on this phone. Install or enable the Google app.");
             return;
         }
-        buffer.setLength(0); partial = ""; userStopped = false; emptyInARow = 0;
+        buffer.setLength(0); partial = ""; userStopped = false; emptyInARow = 0; netErrors = 0; clientErrors = 0;
         bubble.setState(BubbleView.State.LISTENING);
+        setListening(true);
         listen();
     }
 
@@ -224,7 +255,7 @@ public class BubbleService extends Service {
             String best = (r != null && !r.isEmpty() && !r.get(0).isEmpty()) ? r.get(0) : partial;
             append(best);
             partial = "";
-            if (best == null || best.isEmpty()) emptyInARow++; else emptyInARow = 0;
+            if (best == null || best.isEmpty()) emptyInARow++; else { emptyInARow = 0; netErrors = 0; clientErrors = 0; }
             afterSegment();
         }
 
@@ -236,11 +267,14 @@ public class BubbleService extends Service {
                 userStopped = true;
             } else if (err == SpeechRecognizer.ERROR_NETWORK || err == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
                     || err == SpeechRecognizer.ERROR_SERVER) {
-                toast("Speech service needs internet (or download offline speech in Google settings)");
-                userStopped = true;
+                // Brief signal drops are common with the screen off: retry for about a minute before giving up.
+                if (++netErrors > 30) {
+                    toast("Speech service needs internet (or download offline speech in Google settings)");
+                    userStopped = true;
+                }
             } else if (err == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || err == SpeechRecognizer.ERROR_CLIENT) {
                 if (rec != null) { rec.destroy(); rec = null; }
-                emptyInARow++;
+                if (++clientErrors > 20) { toast("Speech service stopped responding"); userStopped = true; }
             } else {
                 emptyInARow++; // no match / silence
             }
@@ -251,13 +285,24 @@ public class BubbleService extends Service {
     /** Called after each recognizer session ends. Keep going until the user taps stop or goes quiet. */
     private void afterSegment() {
         if (bubble == null) return;
-        if (!userStopped && prefs.continuous() && emptyInARow < 2) { listen(); return; }
+        if (!userStopped) {
+            // Continuous mode: never stop on silence, only when the user taps stop.
+            // Off: stop after one quiet stretch, like normal Android voice typing.
+            if (prefs.continuous()) { main.postDelayed(this::listenIfStillOn, (netErrors + clientErrors) > 0 ? 2000 : 150); return; }
+            if (emptyInARow < 1 && buffer.length() == 0) { listen(); return; }
+        }
         finish();
+    }
+
+    private void listenIfStillOn() {
+        if (bubble != null && bubble.getState() == BubbleView.State.LISTENING && !userStopped) listen();
     }
 
     private void finish() {
         main.removeCallbacks(stopFallback);
         if (bubble == null || bubble.getState() != BubbleView.State.LISTENING) return;
+        main.removeCallbacksAndMessages(null);
+        setListening(false);
         if (rec != null) rec.cancel();
         String raw = buffer.toString();
         buffer.setLength(0);
@@ -299,6 +344,7 @@ public class BubbleService extends Service {
     @Override public void onDestroy() {
         running = false;
         main.removeCallbacksAndMessages(null);
+        if (wake != null && wake.isHeld()) wake.release();
         if (rec != null) { rec.destroy(); rec = null; }
         if (bubble != null && wm != null) { try { wm.removeView(bubble); } catch (Exception ignored) { } }
         bubble = null;
